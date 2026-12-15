@@ -6,6 +6,8 @@
 //! `Normalize(mean, std)` -> pad to multiples of 256 with a matching boolean
 //! mask (see `_max_by_axis_pad` in `util/misc.py`).
 
+use std::io::Cursor;
+
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
 use image::{imageops::FilterType, Rgb, RgbImage};
@@ -19,6 +21,9 @@ const PAD_BLOCK: usize = 256;
 
 /// Hard cap on the longest side when no explicit bound is given.
 const DEFAULT_MAX_SIDE: usize = 2560;
+/// Reject decompression bombs before allocating a full RGB image. 24 MP bounds
+/// the decoded RGB buffer to about 72 MiB, even on low-memory phones.
+const MAX_IMAGE_PIXELS: u64 = 24_000_000;
 
 /// Everything needed to run inference and map the result back.
 pub struct Prepared {
@@ -26,8 +31,11 @@ pub struct Prepared {
     pub input: Tensor,
     /// `(1, H, W)` `u8` padding mask (`1` = padded).
     pub mask: Tensor,
-    /// The decoded (unresized) image, kept for annotation.
-    pub original: RgbImage,
+    /// Bounded-resolution RGB image used for the returned preview.
+    pub preview: RgbImage,
+    /// Original dimensions before resize.
+    pub original_w: u32,
+    pub original_h: u32,
     pub resized_w: usize,
     pub resized_h: usize,
     /// Resize factor applied to the original image.
@@ -36,23 +44,33 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn orig_w(&self) -> u32 {
-        self.original.width()
+        self.original_w
     }
 
     pub fn orig_h(&self) -> u32 {
-        self.original.height()
+        self.original_h
     }
 }
 
 /// Decode `bytes` and build the padded/normalized network input.
 ///
-/// `max_side` caps the longest side (pass `0` to disable, matching the
-/// reference `--upper_bound -1`).
+/// `max_side` caps the longest side; `0` uses the hard 2560 px safety cap.
 pub fn prepare(bytes: &[u8], max_side: usize, dev: &Device) -> Result<Prepared> {
-    let decoded = image::load_from_memory(bytes).context("failed to decode image")?;
-    let rgb = decoded.to_rgb8();
-    let (ow, oh) = rgb.dimensions();
+    let (ow, oh) = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("failed to identify image format")?
+        .into_dimensions()
+        .context("failed to read image dimensions")?;
     anyhow::ensure!(ow > 0 && oh > 0, "image has zero size");
+    anyhow::ensure!(
+        ow as u64 * oh as u64 <= MAX_IMAGE_PIXELS,
+        "image is too large to decode safely (maximum 24 megapixels)"
+    );
+    // Consume the decoder so we do not keep its full-resolution buffer alive
+    // alongside the RGB allocation longer than necessary.
+    let rgb = image::load_from_memory(bytes)
+        .context("failed to decode image")?
+        .into_rgb8();
 
     let max_dim = ow.max(oh) as f64;
     let scale = if max_side != 0 && max_dim > max_side as f64 {
@@ -64,11 +82,13 @@ pub fn prepare(bytes: &[u8], max_side: usize, dev: &Device) -> Result<Prepared> 
     };
 
     let (rw, rh, resized) = if scale == 1.0 {
-        (ow as usize, oh as usize, rgb.clone())
+        (ow as usize, oh as usize, rgb)
     } else {
         let nw = ((ow as f64 * scale).round() as usize).max(1);
         let nh = ((oh as f64 * scale).round() as usize).max(1);
         let resized = image::imageops::resize(&rgb, nw as u32, nh as u32, FilterType::Triangle);
+        // Drop the full-resolution photo before creating inference tensors.
+        drop(rgb);
         (nw, nh, resized)
     };
 
@@ -100,7 +120,9 @@ pub fn prepare(bytes: &[u8], max_side: usize, dev: &Device) -> Result<Prepared> 
     Ok(Prepared {
         input,
         mask,
-        original: rgb,
+        preview: resized,
+        original_w: ow,
+        original_h: oh,
         resized_w: rw,
         resized_h: rh,
         scale,
@@ -129,7 +151,7 @@ pub fn map_points(points: &[[f32; 2]], p: &Prepared) -> Vec<[f32; 2]> {
 
 /// Render the green head points plus a `Count : N` title bar.
 pub fn annotate(p: &Prepared, points: &[[f32; 2]]) -> RgbImage {
-    let img = &p.original;
+    let img = &p.preview;
     let (w, h) = (img.width(), img.height());
     let max_dim = w.max(h) as f32;
     let radius = ((max_dim * 0.004).round() as i32).max(3);
@@ -157,15 +179,23 @@ pub fn annotate(p: &Prepared, points: &[[f32; 2]]) -> RgbImage {
 
     let green = Rgb([0, 255, 0]);
     for [x, y] in points {
-        draw_disc(&mut out, *x, *y + bar_h as f32, radius, green);
+        // Points are in original-image coordinates; draw against the bounded
+        // preview retained by Prepared.
+        draw_disc(
+            &mut out,
+            *x * p.scale as f32,
+            *y * p.scale as f32 + bar_h as f32,
+            radius,
+            green,
+        );
     }
     out
 }
 
 /// Downscale `img` so its longest side is at most `max_side` (no-op otherwise).
 ///
-/// The annotation is drawn at the original resolution; this keeps the returned
-/// preview (and therefore the JSON response) small for large uploads.
+/// The image is already bounded by preprocessing; this final guard also
+/// includes the count-title bar in the maximum preview dimensions.
 pub fn fit_within(img: RgbImage, max_side: usize) -> RgbImage {
     let (w, h) = img.dimensions();
     let max_dim = w.max(h) as usize;
