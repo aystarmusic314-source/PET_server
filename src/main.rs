@@ -31,13 +31,13 @@ use model::weights::Weights;
 /// The upload form served at `/`.
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
-/// Largest upload we accept (the reference caps the longest side at 2560).
-const MAX_UPLOAD: usize = 32 * 1024 * 1024;
+/// Bound upload buffering on small-memory devices.
+const MAX_UPLOAD: usize = 16 * 1024 * 1024;
 
-/// Default longest side fed to the network. Larger uploads are downscaled so
-/// inference time and peak memory stay bounded regardless of the input size.
-/// `0` disables the cap (matching the reference `--upper_bound -1`).
-const DEFAULT_MAX_SIDE: usize = 1024;
+/// Default longest side fed to the network. 768 (three 256px pad blocks) trades
+/// some small-head detail for a much lower activation footprint on 2 GB phones.
+/// Larger uploads are downscaled before inference; `0` disables this cap.
+const DEFAULT_MAX_SIDE: usize = 768;
 
 /// JPEG quality for the annotated image returned to the browser. A photo PNG is
 /// many times larger than the equivalent JPEG, which makes the response slow to
@@ -47,8 +47,11 @@ const JPEG_QUALITY: u8 = 88;
 struct AppState {
     pet: Arc<Pet>,
     device: Device,
-    /// Longest side actually fed to the network (`0` = unlimited).
+    /// Longest side actually fed to the network (`0` = use the 2560 px safety cap).
     max_side: usize,
+    /// Inference is CPU- and memory-heavy; never allow concurrent image runs
+    /// to multiply peak RAM usage on mobile devices.
+    inference_permit: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Serialize)]
@@ -79,7 +82,7 @@ async fn main() -> Result<()> {
         .unwrap_or(8080);
 
     // Optional cap on the longest side: 3rd CLI arg, else `PET_MAX_SIDE`, else
-    // the default. `0` disables it. Lower it on slow/phone hardware.
+    // the default. `0` bypasses the mobile cap but retains the 2560 px safety cap.
     let max_side: usize = std::env::args()
         .nth(3)
         .or_else(|| std::env::var("PET_MAX_SIDE").ok())
@@ -97,6 +100,7 @@ async fn main() -> Result<()> {
         pet: Arc::new(pet),
         device,
         max_side,
+        inference_permit: Arc::new(tokio::sync::Semaphore::new(1)),
     });
 
     let app = Router::new()
@@ -122,6 +126,21 @@ async fn count(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    // Reject rather than queue concurrent uploads. Queued image bodies and
+    // overlapping tensor activations are a common source of mobile OOM kills.
+    let permit = state
+        .inference_permit
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "server is busy counting another image; retry shortly".to_owned(),
+                }),
+            )
+        })?;
+
     // Pull the first `file`/`image` field out of the multipart body.
     let mut bytes: Option<Vec<u8>> = None;
     while let Some(field) = multipart.next_field().await.map_err(bad_request)? {
@@ -138,7 +157,10 @@ async fn count(
 
     // The model is CPU-bound; keep it off the async runtime threads.
     let state2 = state.clone();
-    let result = tokio::task::spawn_blocking(move || run(&state2, &bytes))
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run(&state2, &bytes)
+    })
         .await
         .map_err(|e| internal(e.to_string()))?;
 
@@ -183,12 +205,12 @@ fn run(state: &AppState, bytes: &[u8]) -> Result<Outcome> {
         prep.resized_w,
     )?;
     let points = imaging::map_points(&raw, &prep);
-    // Cap the preview size as well: the annotation is drawn at the original
-    // resolution, so without this a large upload returns a many-megabyte image.
+    // The preview is already bounded by preprocessing; this also accounts for
+    // the title strip so the serialized response stays small.
     let annotated: RgbImage = imaging::fit_within(imaging::annotate(&prep, &points), state.max_side);
 
-    // Encode as JPEG: a full-resolution photo PNG is many megabytes (slow to
-    // send, a frequent `Failed to fetch` trigger); JPEG is a fraction of that.
+    // JPEG keeps the already bounded preview and base64 JSON response compact
+    // for clients on a local/mobile Wi-Fi connection.
     let mut jpg = Vec::new();
     JpegEncoder::new_with_quality(&mut Cursor::new(&mut jpg), JPEG_QUALITY)
         .write_image(
