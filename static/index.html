@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>PET Crowd Counter</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --surface: #151c33;
+    --surface-2: #1d2745;
+    --border: #2c3a63;
+    --text: #e8ecf8;
+    --muted: #93a0c4;
+    --accent: #4ade80;
+    --accent-2: #38bdf8;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(1100px 600px at 12% -8%, #1b2a55 0%, transparent 55%),
+      radial-gradient(900px 500px at 105% 0%, #14324a 0%, transparent 50%),
+      var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-text-size-adjust: 100%;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 28px 18px 64px; }
+  header { text-align: center; margin-bottom: 26px; }
+  h1 {
+    font-size: clamp(22px, 5vw, 34px);
+    margin: 0 0 8px;
+    letter-spacing: -0.02em;
+  }
+  header p { margin: 0; color: var(--muted); font-size: clamp(13px, 2.6vw, 15px); }
+  .badge {
+    display: inline-flex; gap: 8px; align-items: center;
+    margin-top: 14px; padding: 5px 12px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--border);
+    font-size: 12px; color: var(--muted);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 18px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+  }
+
+  #drop {
+    border: 2px dashed var(--border);
+    border-radius: 14px;
+    padding: clamp(22px, 6vw, 44px) 18px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color .18s, background .18s, transform .18s;
+    background: var(--surface-2);
+  }
+  #drop:hover, #drop.hover { border-color: var(--accent-2); background: #223055; }
+  #drop:active { transform: scale(0.995); }
+  #drop .big { font-size: clamp(15px, 3.5vw, 18px); font-weight: 600; }
+  #drop .small { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  #drop svg { width: 42px; height: 42px; margin-bottom: 10px; opacity: .85; }
+
+  .row { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+  button {
+    flex: 1 1 160px;
+    padding: 13px 18px;
+    border-radius: 12px;
+    border: 1px solid transparent;
+    font-size: 15px;
+    font-weight: 650;
+    cursor: pointer;
+    transition: filter .15s, opacity .15s, transform .1s;
+    font-family: inherit;
+  }
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  #go { background: linear-gradient(135deg, var(--accent), #22c55e); color: #06170c; }
+  #go:hover:not(:disabled) { filter: brightness(1.08); }
+  #reset { background: var(--surface-2); color: var(--text); border-color: var(--border); flex: 0 0 auto; }
+
+  #preview { display: none; margin-top: 16px; }
+  #preview img {
+    width: 100%; border-radius: 12px; display: block;
+    border: 1px solid var(--border); background: #0d1426;
+  }
+
+  #status { margin-top: 16px; font-size: 14px; color: var(--muted); min-height: 20px; }
+  #status.error { color: var(--danger); }
+
+  .spinner {
+    display: inline-block; width: 14px; height: 14px; vertical-align: -2px;
+    margin-right: 8px; border: 2px solid rgba(255,255,255,.25);
+    border-top-color: var(--accent-2); border-radius: 50%;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #result { margin-top: 20px; display: none; }
+  .count-card {
+    display: flex; align-items: center; gap: 18px;
+    background: linear-gradient(135deg, rgba(74,222,128,.12), rgba(56,189,248,.10));
+    border: 1px solid rgba(74,222,128,.35);
+    border-radius: 16px; padding: 18px 20px; margin-bottom: 16px;
+  }
+  .count-card .num { font-size: clamp(38px, 11vw, 60px); font-weight: 800; line-height: 1; color: var(--accent); }
+  .count-card .label { color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: .12em; }
+  .count-card .sub { color: var(--muted); font-size: 13px; margin-top: 5px; }
+  #result img { width: 100%; border-radius: 14px; display: block; border: 1px solid var(--border); }
+
+  footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 26px; line-height: 1.7; }
+  code { background: var(--surface-2); padding: 2px 6px; border-radius: 6px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>PET Crowd Counter</h1>
+    <p>Upload a crowd photo &mdash; get head points and the total count.</p>
+    <span class="badge"><span class="dot"></span> Rust + candle &middot; runs on arm64 CPU</span>
+  </header>
+
+  <div class="card">
+    <div id="drop" role="button" tabindex="0" aria-label="Choose an image">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+        <path d="M12 3v13"/><path d="m7 8 5-5 5 5"/>
+      </svg>
+      <div class="big">Tap to choose an image</div>
+      <div class="small">or drag &amp; drop &middot; JPG / PNG / WEBP / BMP</div>
+      <input id="file" type="file" accept="image/*" hidden />
+    </div>
+
+    <div id="preview"><img id="preview-img" alt="Selected image preview" /></div>
+
+    <div class="row">
+      <button id="go" disabled>Count people</button>
+      <button id="reset">Clear</button>
+    </div>
+
+    <div id="status"></div>
+  </div>
+
+  <div id="result">
+    <div class="count-card">
+      <div class="num" id="count">0</div>
+      <div>
+        <div class="label">People detected</div>
+        <div class="sub" id="meta"></div>
+      </div>
+    </div>
+    <img id="out-img" alt="Annotated result" />
+  </div>
+
+  <footer>
+    Model: <code>Awiros/crowd-counting-and-localization</code><br />
+    Endpoint: <code>POST /api/count</code>
+  </footer>
+</div>
+
+<script>
+  const drop = document.getElementById('drop');
+  const fileInput = document.getElementById('file');
+  const preview = document.getElementById('preview');
+  const previewImg = document.getElementById('preview-img');
+  const goBtn = document.getElementById('go');
+  const resetBtn = document.getElementById('reset');
+  const statusEl = document.getElementById('status');
+  const result = document.getElementById('result');
+  const countEl = document.getElementById('count');
+  const metaEl = document.getElementById('meta');
+  const outImg = document.getElementById('out-img');
+
+  let picked = null;
+
+  function setStatus(text, isError) {
+    statusEl.className = isError ? 'error' : '';
+    statusEl.innerHTML = text;
+  }
+
+  function choose(file) {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setStatus('Please choose an image file.', true);
+      return;
+    }
+    picked = file;
+    previewImg.src = URL.createObjectURL(file);
+    preview.style.display = 'block';
+    goBtn.disabled = false;
+    result.style.display = 'none';
+    setStatus('Ready: ' + file.name);
+  }
+
+  drop.addEventListener('click', () => fileInput.click());
+  drop.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }
+  });
+  fileInput.addEventListener('change', () => choose(fileInput.files[0]));
+
+  ['dragenter', 'dragover'].forEach(ev =>
+    drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('hover'); }));
+  ['dragleave', 'drop'].forEach(ev =>
+    drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('hover'); }));
+  drop.addEventListener('drop', (e) => {
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) { fileInput.files = e.dataTransfer.files; choose(f); }
+  });
+
+  resetBtn.addEventListener('click', () => {
+    picked = null;
+    fileInput.value = '';
+    previewImg.removeAttribute('src');
+    preview.style.display = 'none';
+    result.style.display = 'none';
+    goBtn.disabled = true;
+    setStatus('');
+  });
+
+  goBtn.addEventListener('click', async () => {
+    if (!picked) return;
+    goBtn.disabled = true;
+    resetBtn.disabled = true;
+    result.style.display = 'none';
+    setStatus('<span class="spinner"></span>Running the model&hellip;');
+
+    try {
+      const fd = new FormData();
+      fd.append('file', picked, picked.name);
+      const res = await fetch('/api/count', { method: 'POST', body: fd });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error((data && data.error) || ('HTTP ' + res.status));
+      }
+      countEl.textContent = data.count;
+      metaEl.textContent = data.points.length + ' points \u00b7 ' + data.width + '\u00d7' + data.height + ' px';
+      outImg.src = data.image;
+      result.style.display = 'block';
+      setStatus('Done.');
+      result.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (err) {
+      setStatus('Error: ' + err.message, true);
+    } finally {
+      goBtn.disabled = false;
+      resetBtn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>
