@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: pet-crowd-counter
+    runtime: docker
+    plan: standard
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: PET_API_KEY
+        generateValue: true
+      - key: PET_MODEL_URL
+        sync: false
+      - key: PET_MODEL_PATH
+        value: /var/data/PET_Finetuned.safetensors
+      - key: PET_MAX_SIDE
+        value: "512"
+    disk:
+      name: pet-model
+      mountPath: /var/data
+      sizeGB: 1

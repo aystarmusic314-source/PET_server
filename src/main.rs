@@ -18,7 +18,7 @@ use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use candle_core::Device;
 use image::codecs::jpeg::JpegEncoder;
@@ -60,11 +60,15 @@ async fn main() -> Result<()> {
     let weights = std::env::args()
         .nth(1)
         .map(PathBuf::from)
+        .or_else(|| std::env::var_os("PET_MODEL_PATH").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("PET_Finetuned.safetensors"));
-    let port: u16 = std::env::args()
-        .nth(2)
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
+    let port: u16 = match std::env::args().nth(2) {
+        Some(port) => port.parse().context("port argument must be a valid u16")?,
+        None => std::env::var("PORT")
+            .unwrap_or_else(|_| "8080".to_owned())
+            .parse()
+            .context("PORT must be a valid u16")?,
+    };
 
     // Optional cap on the longest side: 3rd CLI arg, else `PET_MAX_SIDE`, else
     // the default. `0` bypasses the mobile cap but retains the 2560 px safety cap.
@@ -95,6 +99,7 @@ async fn main() -> Result<()> {
     });
 
     let app = Router::new()
+        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/count", post(count))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .with_state(state);
