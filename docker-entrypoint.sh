@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 
-model_path="${PET_MODEL_PATH:-/var/data/PET_Finetuned.safetensors}"
+model_path="${PET_MODEL_PATH:-/tmp/PET_Finetuned.safetensors}"
 
 if [ ! -s "$model_path" ]; then
     if [ -z "${PET_MODEL_URL:-}" ]; then
-        echo "Model checkpoint missing at $model_path; set PET_MODEL_URL or provision the mounted disk." >&2
+        echo "Model checkpoint missing at $model_path; set PET_MODEL_URL or place the checkpoint at that path." >&2
         exit 1
     fi
 

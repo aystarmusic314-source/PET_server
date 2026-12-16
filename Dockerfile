@@ -16,6 +16,6 @@ RUN apt-get update \
 COPY --from=builder /app/target/release/crowd-count-pet /usr/local/bin/crowd-count-pet
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-ENV PET_MODEL_PATH=/var/data/PET_Finetuned.safetensors
+ENV PET_MODEL_PATH=/tmp/PET_Finetuned.safetensors
 EXPOSE 8080
 ENTRYPOINT ["sh", "/usr/local/bin/docker-entrypoint.sh"]
