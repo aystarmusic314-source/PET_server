@@ -139,6 +139,9 @@ impl Backbone {
     pub fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let x1 = run_ops(&self.body1, x)?;
         let x2 = run_ops(&self.body2, &x1)?;
+        // The /2 feature map can be large (128 × 512 × 512 at 1024px input)
+        // and is no longer needed once the /4 stage has completed.
+        drop(x1);
         let x3 = run_ops(&self.body3, &x2)?;
         let x4 = run_ops(&self.body4, &x3)?;
         // fpn([feats[1], feats[2], feats[3]])

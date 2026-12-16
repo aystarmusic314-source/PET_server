@@ -150,8 +150,7 @@ pub fn map_points(points: &[[f32; 2]], p: &Prepared) -> Vec<[f32; 2]> {
 }
 
 /// Render the green head points plus a `Count : N` title bar.
-pub fn annotate(p: &Prepared, points: &[[f32; 2]]) -> RgbImage {
-    let img = &p.preview;
+pub fn annotate(img: &RgbImage, resize_scale: f64, points: &[[f32; 2]]) -> RgbImage {
     let (w, h) = (img.width(), img.height());
     let max_dim = w.max(h) as f32;
     let radius = ((max_dim * 0.004).round() as i32).max(3);
@@ -179,12 +178,12 @@ pub fn annotate(p: &Prepared, points: &[[f32; 2]]) -> RgbImage {
 
     let green = Rgb([0, 255, 0]);
     for [x, y] in points {
-        // Points are in original-image coordinates; draw against the bounded
-        // preview retained by Prepared.
+        // Points are in original-image coordinates; scale them onto the
+        // bounded-resolution image used for the preview.
         draw_disc(
             &mut out,
-            *x * p.scale as f32,
-            *y * p.scale as f32 + bar_h as f32,
+            *x * resize_scale as f32,
+            *y * resize_scale as f32 + bar_h as f32,
             radius,
             green,
         );
