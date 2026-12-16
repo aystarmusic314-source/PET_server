@@ -1,42 +1,64 @@
-# PET crowd-counting server (CPU / Termux)
+# PET crowd counter API (Termux / CPU)
 
-This is a single-image HTTP service: upload an image to `/` or `POST /api/count` and get the head count, point coordinates, and an annotated JPEG. The model is kept in a local `PET_Finetuned.safetensors` file; the small checkpoint tracked in this repository is only a placeholder and is **not** usable model data.
+This server exposes a single authenticated REST endpoint. It has no browser UI. Send a multipart image and receive the annotated JPEG as the response body; the head count is included both in the image title and as an integer in the `X-Head-Count` response header.
 
-## 2 GB Android / Termux
+The repository's `PET_Finetuned.safetensors` is a placeholder, not a usable checkpoint. Put the real PET checkpoint on the phone and do not commit it.
 
-Put the real checkpoint on the phone (do not commit it), then build from Termux's private home directory, not from shared storage:
+## Termux startup
+
+Build from Termux's private home directory (not shared storage), so Cargo's build output is usable and persistent:
 
 ```sh
 pkg update
 pkg install rust clang make
 cd ~/pet
-# Copy the actual checkpoint here, if it is not already present.
-# cp ~/storage/shared/PET_Finetuned.safetensors ./PET_Finetuned.safetensors
 
 unset RUSTFLAGS
 export RUSTFLAGS="-C link-arg=-Wl,--threads=1"
 export CARGO_BUILD_JOBS=1
 cargo build --release
-./target/release/crowd-count-pet ./PET_Finetuned.safetensors 8080
+
+# Choose a private, long random token and keep it for both server and clients.
+export PET_API_KEY="replace-with-a-private-token-at-least-32-characters-long"
+PET_MAX_SIDE=1024 ./target/release/crowd-count-pet ./PET_Finetuned.safetensors 8080
 ```
 
-Open `http://PHONE_LAN_IP:8080` from another device on the same Wi-Fi. Allow Termux through Android's battery/background restrictions if Android suspends the server.
+The default inference cap is **1024 px**. PET pads inputs to 256-pixel blocks. `PET_MAX_SIDE=768` or `512` lowers memory use at the cost of small-head detail; use a lower value if Android kills the process. Only one inference is admitted at once; simultaneous requests get HTTP 503. Uploads are limited to 16 MiB and images above 24 megapixels are rejected before full decoding.
 
-The default maximum inference side is **768 px**, padded internally to 256-pixel blocks. This is intentionally lower than the previous 1024 px default to reduce PET's large intermediate feature/attention tensors and runtime on a 2 GB phone. It can reduce accuracy for very small heads. To favor detail over memory, try `PET_MAX_SIDE=1024` (or pass `1024` as the third argument); use lower values such as `512` if the phone still gets killed. Avoid `0` on a memory-constrained device: it bypasses the 768 px mobile cap (while retaining a 2560 px hard safety cap). At most one inference runs at a time; a simultaneous request receives HTTP 503 rather than risking overlapping inference OOMs. Uploads are limited to 16 MiB and images above 24 megapixels are rejected before full decoding.
+### Important: the 512 MiB target
 
-For predictable repeat use, reuse the same release build. `CARGO_BUILD_JOBS=1` limits concurrent compilation, but it does not reduce the number of crates needed: Cargo compiles the transitive crates required by Candle, Axum, image decoding, and this application. Axum's unused default feature bundle and Tokio's `full` feature have been removed. The first clean build can still compile hundreds of dependency crates and take a while; subsequent builds reuse `target/` and compile only changed dependencies. Do not run `cargo clean` between builds.
-
-The service bounds preview image memory by annotating the already-downscaled RGB image instead of making a second full-resolution copy. It also drops the source-resolution image after resizing, limits decoded pixel count, and rejects overlapping inferences. The browser revokes old preview URLs and clears previous result images when selecting or clearing files. The inference model itself remains resident between requests, which is required for a usable server; per-image input and intermediate tensors are owned by each inference and released when it finishes.
-
-## Model weights
-
-Replace the placeholder `PET_Finetuned.safetensors` with the correct checkpoint on the phone. Keep real weights out of Git (they are large and usually exceed GitHub's file-size limit). This server expects the PET safetensors parameter names documented in `src/model/pet.rs`; a checkpoint from a different model/configuration will fail to load or produce invalid results.
+This code releases large backbone intermediates as soon as they are no longer needed, drops request tensors before encoding the output, and avoids base64/JSON copies by returning the JPEG directly. However, **512 MiB at 1024 px cannot be guaranteed with this model and the current F32 Candle CPU implementation**. A 225 MB checkpoint alone occupies a substantial part of that budget, and VGG/PET needs large full-precision feature maps and temporary convolution buffers. Android also needs memory outside this process. Profile on the actual phone; if it OOMs, reduce `PET_MAX_SIDE` (start at 768, then 512). A reliable 1024 px / 512 MiB guarantee would require a separately validated quantized or memory-optimized inference runtime/model, not just HTTP or Rust-side cache changes.
 
 ## API
 
-`POST /api/count` accepts multipart form data with a `file` or `image` field. The successful JSON response contains:
+`POST /api/count` expects `multipart/form-data` with a field named `image` or `file`, and requires the bearer token configured in `PET_API_KEY`:
 
-- `count`: detected head count
-- `points`: head points in original-image pixel coordinates
-- `image`: annotated JPEG as a data URL
-- `width`, `height`: original image dimensions
+```sh
+curl -sS -D response.headers \
+  -H "Authorization: Bearer $PET_API_KEY" \
+  -F "image=@crowd.jpg" \
+  https://YOUR_HTTPS_TUNNEL_HOST/api/count \
+  -o annotated.jpg
+
+grep -i '^x-head-count:' response.headers
+```
+
+Success response:
+
+- Body: annotated `image/jpeg`
+- `X-Head-Count`: base-10 integer count
+- `Cache-Control: no-store`
+
+Errors are JSON with an appropriate HTTP error status. The server has no frontend route. For trusted LAN-only testing, replace the URL with `http://PHONE_LAN_IP:8080/api/count`.
+
+## Access from outside your Wi-Fi
+
+The server binds to `0.0.0.0`, but that only makes it reachable on interfaces the phone/network can route to; it does **not** create internet reachability. For access from anywhere, put an HTTPS reverse proxy/tunnel in front of port 8080 (for example, an outbound tunnel service) or use a VPN overlay for private access. Many mobile providers and home ISPs use CGNAT, where router port-forwarding cannot work. If using a public IP and port forwarding, reserve the phone's LAN address and forward the port deliberately.
+
+Do not expose this plain-HTTP port directly to the public internet: the bearer token and uploaded images need TLS in transit. Keep the API token private, use HTTPS at the proxy/tunnel, and restrict who can reach it. The token protects inference from anonymous use, which otherwise could consume the phone's CPU/RAM and data.
+
+## Build notes
+
+`CARGO_BUILD_JOBS=1` limits concurrent compilation; it does not eliminate transitive crates used by Candle, Axum, image decoding, and this server. Unused Axum defaults, Tokio's `full` feature, and the browser/base64 response path are removed. The first clean build can still compile many crates; subsequent builds reuse `target/`. Do not run `cargo clean` between builds.
+
+The safetensors names must match the PET model configuration documented in `src/model/pet.rs`. A checkpoint for another model/configuration will not work.

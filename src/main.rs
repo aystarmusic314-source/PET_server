@@ -1,9 +1,8 @@
 //! Crowd counting + head localisation HTTP service.
 //!
-//! Upload an image and get back the annotated image (head points + count)
-//! together with the raw numbers. The model is the Awiros PET checkpoint
-//! (`PET_Finetuned.safetensors`) running on pure-CPU candle, which makes the
-//! binary portable to arm64 mobile hardware.
+//! POST a multipart image and receive an annotated JPEG; the integer head count
+//! is returned in the `X-Head-Count` response header. The model is the Awiros
+//! PET checkpoint (`PET_Finetuned.safetensors`) running on pure-CPU candle.
 
 mod imaging;
 mod model;
@@ -11,15 +10,16 @@ mod model;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, Multipart, State};
-use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::response::Response;
+use axum::routing::post;
 use axum::{Json, Router};
-use base64::Engine;
 use candle_core::Device;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ImageEncoder, RgbImage};
@@ -28,20 +28,15 @@ use serde::Serialize;
 use model::pet::Pet;
 use model::weights::Weights;
 
-/// The upload form served at `/`.
-const INDEX_HTML: &str = include_str!("../static/index.html");
-
 /// Bound upload buffering on small-memory devices.
 const MAX_UPLOAD: usize = 16 * 1024 * 1024;
 
-/// Default longest side fed to the network. 768 (three 256px pad blocks) trades
-/// some small-head detail for a much lower activation footprint on 2 GB phones.
-/// Larger uploads are downscaled before inference; `0` disables this cap.
-const DEFAULT_MAX_SIDE: usize = 768;
+/// Default longest side fed to the network. This is the requested 1024 px cap;
+/// use PET_MAX_SIDE=512 on devices with a smaller process-memory budget.
+const DEFAULT_MAX_SIDE: usize = 1024;
 
-/// JPEG quality for the annotated image returned to the browser. A photo PNG is
-/// many times larger than the equivalent JPEG, which makes the response slow to
-/// transfer (and a common cause of `Failed to fetch` on flaky/mobile links).
+/// JPEG quality for the annotated image returned by the API. This keeps the
+/// response compact for clients on mobile data or an internet tunnel.
 const JPEG_QUALITY: u8 = 88;
 
 struct AppState {
@@ -49,20 +44,10 @@ struct AppState {
     device: Device,
     /// Longest side actually fed to the network (`0` = use the 2560 px safety cap).
     max_side: usize,
+    api_key: Arc<str>,
     /// Inference is CPU- and memory-heavy; never allow concurrent image runs
     /// to multiply peak RAM usage on mobile devices.
     inference_permit: Arc<tokio::sync::Semaphore>,
-}
-
-#[derive(Serialize)]
-struct CountResponse {
-    count: usize,
-    /// `[x, y]` head points in original-image pixels.
-    points: Vec<[f32; 2]>,
-    /// `data:image/jpeg;base64,...` of the annotated image.
-    image: String,
-    width: u32,
-    height: u32,
 }
 
 #[derive(Serialize)]
@@ -89,22 +74,27 @@ async fn main() -> Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_MAX_SIDE);
 
+    let api_key = std::env::var("PET_API_KEY")
+        .context("set PET_API_KEY to a private token of at least 32 characters")?;
+    anyhow::ensure!(api_key.len() >= 32, "PET_API_KEY must be at least 32 characters");
+
     let device = Device::Cpu;
     println!("loading weights from {}", weights.display());
     let w = Weights::load(&weights, &device)
         .with_context(|| format!("failed to load `{}`", weights.display()))?;
     let pet = Pet::load(&w)?;
+    drop(w);
     println!("model ready (max side {} px)", max_side);
 
     let state = Arc::new(AppState {
         pet: Arc::new(pet),
         device,
         max_side,
+        api_key: Arc::from(api_key),
         inference_permit: Arc::new(tokio::sync::Semaphore::new(1)),
     });
 
     let app = Router::new()
-        .route("/", get(index))
         .route("/api/count", post(count))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .with_state(state);
@@ -118,14 +108,25 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
-}
-
 async fn count(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     mut multipart: Multipart,
-) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
+    let expected = format!("Bearer {}", state.api_key.as_ref());
+    let supplied = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if supplied != expected.as_str() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "missing or invalid bearer token".to_owned(),
+            }),
+        ));
+    }
+
     // Reject rather than queue concurrent uploads. Queued image bodies and
     // overlapping tensor activations are a common source of mobile OOM kills.
     let permit = state
@@ -159,45 +160,33 @@ async fn count(
     let state2 = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        run(&state2, &bytes)
+        run(&state2, bytes)
     })
         .await
         .map_err(|e| internal(e.to_string()))?;
 
-    match result {
-        Ok(resp) => Ok((StatusCode::OK, Json(resp.into_json()))),
-        Err(e) => Err(internal(format!("{e:#}"))),
-    }
+    let outcome = result.map_err(|e| internal(format!("{e:#}")))?;
+    let count_header = HeaderValue::from_str(&outcome.count.to_string())
+        .map_err(|e| internal(e.to_string()))?;
+    let mut response = Response::new(axum::body::Body::from(outcome.jpg));
+    *response.status_mut() = StatusCode::OK;
+    let response_headers = response.headers_mut();
+    response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    response_headers.insert(HeaderName::from_static("x-head-count"), count_header);
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
-/// The successful response plus the raw image bytes, converted to JSON on the
-/// way out.
+/// Image body plus the exact integer returned through `X-Head-Count`.
 struct Outcome {
     count: usize,
-    points: Vec<[f32; 2]>,
     jpg: Vec<u8>,
-    width: u32,
-    height: u32,
 }
 
-impl Outcome {
-    fn into_json(self) -> CountResponse {
-        CountResponse {
-            count: self.count,
-            points: self.points,
-            image: format!(
-                "data:image/jpeg;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(&self.jpg)
-            ),
-            width: self.width,
-            height: self.height,
-        }
-    }
-}
-
-fn run(state: &AppState, bytes: &[u8]) -> Result<Outcome> {
+fn run(state: &AppState, bytes: Vec<u8>) -> Result<Outcome> {
     let started = std::time::Instant::now();
-    let prep = imaging::prepare(bytes, state.max_side, &state.device)?;
+    let prep = imaging::prepare(&bytes, state.max_side, &state.device)?;
+    drop(bytes);
     let raw = state.pet.infer(
         &prep.input,
         &prep.mask,
@@ -205,12 +194,22 @@ fn run(state: &AppState, bytes: &[u8]) -> Result<Outcome> {
         prep.resized_w,
     )?;
     let points = imaging::map_points(&raw, &prep);
-    // The preview is already bounded by preprocessing; this also accounts for
-    // the title strip so the serialized response stays small.
-    let annotated: RgbImage = imaging::fit_within(imaging::annotate(&prep, &points), state.max_side);
+    let count = points.len();
+    let scale = prep.scale;
 
-    // JPEG keeps the already bounded preview and base64 JSON response compact
-    // for clients on a local/mobile Wi-Fi connection.
+    // Inference is finished. Release its inputs before rendering/encoding the
+    // result, reducing the peak overlap between model tensors and image buffers.
+    drop(raw);
+    drop(prep.input);
+    drop(prep.mask);
+    let annotated: RgbImage = imaging::fit_within(
+        imaging::annotate(&prep.preview, scale, &points),
+        state.max_side,
+    );
+    drop(points);
+    drop(prep.preview);
+
+    // Return JPEG bytes directly: no base64 copy or JSON image serialization.
     let mut jpg = Vec::new();
     JpegEncoder::new_with_quality(&mut Cursor::new(&mut jpg), JPEG_QUALITY)
         .write_image(
@@ -223,19 +222,13 @@ fn run(state: &AppState, bytes: &[u8]) -> Result<Outcome> {
 
     eprintln!(
         "counted {} heads (preview {}x{}) in {:.1}s",
-        points.len(),
+        count,
         annotated.width(),
         annotated.height(),
         started.elapsed().as_secs_f32(),
     );
 
-    Ok(Outcome {
-        count: points.len(),
-        points,
-        jpg,
-        width: prep.orig_w(),
-        height: prep.orig_h(),
-    })
+    Ok(Outcome { count, jpg })
 }
 
 fn bad_request(e: impl std::fmt::Display) -> (StatusCode, Json<ErrorResponse>) {
